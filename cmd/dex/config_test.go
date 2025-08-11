@@ -3,6 +3,7 @@ package main
 import (
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ghodss/yaml"
@@ -449,6 +450,96 @@ logger:
 	}
 
 	if diff := pretty.Compare(c, want); diff != "" {
+		t.Errorf("got!=want: %s", diff)
+	}
+}
+
+func TestUnmarshalConfigWithMountedSecrets(t *testing.T) {
+	// Create a temporary secret file
+	var err error
+	secretContent := []byte("secret-test-value")
+	secretPassword := []byte("very-secret-password")
+
+	tmpdir, err := os.MkdirTemp("", "dex-test")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpdir)
+
+	secretPath := tmpdir + "/test-secret"
+	if err = os.WriteFile(secretPath, secretContent, 0600); err != nil {
+		t.Fatalf("failed to create test secret file: %v", err)
+	}
+	anotherSecretPath := tmpdir + "/test-password"
+	if err = os.WriteFile(anotherSecretPath, secretPassword, 0600); err != nil {
+		t.Fatalf("failed to create test secret password file: %v", err)
+	}
+
+	// Create a temporary secret file that will be missing - use a nonexistent path in the temp dir
+	missingSecretPath := tmpdir + "/missing-secret"
+
+	rawConfig := []byte(`
+issuer: http://127.0.0.1:5556/dex
+storage:
+  type: postgres
+  config:
+    host: "file:` + secretPath + `"
+    password: "file:` + missingSecretPath + `"
+    port: 5432
+web:
+  http: 127.0.0.1:5556
+`)
+
+	// Test with missing secret file
+	var c1 Config
+	err = yaml.Unmarshal(rawConfig, &c1)
+	if err == nil {
+		t.Error("expected error due to missing secret file, got none")
+	}
+	if err != nil && !strings.Contains(err.Error(), missingSecretPath) {
+		t.Errorf("expected error about missing secret file, got: %v", err)
+	}
+
+	// Test with only valid secret file by removing the missing secret reference
+	rawConfigValid := []byte(`
+issuer: http://127.0.0.1:5556/dex
+storage:
+  type: postgres
+  config:
+    host: "file:` + secretPath + `"
+    password: "file:` + anotherSecretPath + `"
+    port: 5432
+web:
+  http: 127.0.0.1:5556
+`)
+
+	want := Config{
+		Issuer: "http://127.0.0.1:5556/dex",
+		Storage: Storage{
+			Type: "postgres",
+			Config: &sql.Postgres{
+				NetworkDB: sql.NetworkDB{
+					Host:              string(secretContent),
+					Password:          string(secretPassword),
+					Port:              5432,
+					MaxOpenConns:      5,
+					MaxIdleConns:      3,
+					ConnMaxLifetime:   30,
+					ConnectionTimeout: 3,
+				},
+			},
+		},
+		Web: Web{
+			HTTP: "127.0.0.1:5556",
+		},
+	}
+
+	var c2 Config
+	if err := yaml.Unmarshal(rawConfigValid, &c2); err != nil {
+		t.Fatalf("failed to decode config with valid secrets: %v", err)
+	}
+
+	if diff := pretty.Compare(c2, want); diff != "" {
 		t.Errorf("got!=want: %s", diff)
 	}
 }

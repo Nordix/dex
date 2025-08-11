@@ -284,25 +284,56 @@ func getORMBasedSQLStorage(normal, entBased StorageConfig) func() StorageConfig 
 	}
 }
 
-// Recursively expand environment variables in the map to avoid
-// issues with JSON special characters and escapes
-func expandEnvInMap(m map[string]interface{}) {
+// readSecretFromFile reads the content of a file and returns it with trailing newlines removed
+func readSecretFromFile(path string) (string, error) {
+	path = strings.TrimPrefix(path, "file:")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read secret file %s: %v", path, err)
+	}
+	return strings.TrimRight(string(content), "\n"), nil
+}
+
+// Recursively expand environment variables and mounted secrets in the map
+func expandEnvInMap(m map[string]interface{}) error {
 	for k, v := range m {
 		switch vt := v.(type) {
 		case string:
-			m[k] = os.ExpandEnv(vt)
+			// Handle mounted secret references in the format "file:/path/to/secret"
+			if strings.HasPrefix(vt, "file:") {
+				content, err := readSecretFromFile(vt)
+				if err != nil {
+					return err
+				}
+				m[k] = content
+			} else {
+				m[k] = os.ExpandEnv(vt)
+			}
 		case map[string]interface{}:
-			expandEnvInMap(vt)
+			if err := expandEnvInMap(vt); err != nil {
+				return err
+			}
 		case []interface{}:
 			for i, item := range vt {
 				if itemMap, ok := item.(map[string]interface{}); ok {
-					expandEnvInMap(itemMap)
+					if err := expandEnvInMap(itemMap); err != nil {
+						return err
+					}
 				} else if itemString, ok := item.(string); ok {
-					vt[i] = os.ExpandEnv(itemString)
+					if strings.HasPrefix(itemString, "file:") {
+						content, err := readSecretFromFile(itemString)
+						if err != nil {
+							return err
+						}
+						vt[i] = content
+					} else {
+						vt[i] = os.ExpandEnv(itemString)
+					}
 				}
 			}
 		}
 	}
+	return nil
 }
 
 var storages = map[string]func() StorageConfig{
@@ -338,9 +369,11 @@ func (s *Storage) UnmarshalJSON(b []byte) error {
 				return fmt.Errorf("unmarshal config for env expansion: %v", err)
 			}
 
-			// Recursively expand environment variables in the map to avoid
-			// issues with JSON special characters and escapes
-			expandEnvInMap(rawMap)
+			// Recursively expand environment variables and mounted secrets
+			// to avoid issues with JSON special characters and escapes
+			if err := expandEnvInMap(rawMap); err != nil {
+				return fmt.Errorf("expand variables and secrets: %v", err)
+			}
 
 			// Marshal the expanded map back to JSON
 			expandedData, err := json.Marshal(rawMap)
@@ -399,9 +432,10 @@ func (c *Connector) UnmarshalJSON(b []byte) error {
 				return fmt.Errorf("unmarshal config for env expansion: %v", err)
 			}
 
-			// Recursively expand environment variables in the map to avoid
-			// issues with JSON special characters and escapes
-			expandEnvInMap(rawMap)
+			// Recursively expand environment variables and mounted secrets
+			if err := expandEnvInMap(rawMap); err != nil {
+				return fmt.Errorf("expand variables and secrets: %v", err)
+			}
 
 			// Marshal the expanded map back to JSON
 			expandedData, err := json.Marshal(rawMap)
